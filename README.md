@@ -43,6 +43,14 @@ make test
 
 Outputs: `web-browser-fullscreen-test.elf` and `web-browser-restore-test.elf`. Send them in the same way. Test builds additionally enable a slow memory scan as the final fallback.
 
+For smaller builds without built-in firmware offset tables:
+
+```sh
+make no-reference
+```
+
+Outputs: `web-browser-fullscreen-no-reference.elf` and `web-browser-restore-no-reference.elf`. These use the release discovery paths: valid INI first, then dynamic discovery. Newly discovered offsets are saved to the same INI for later runs. Initial discovery takes longer than a built-in reference hit.
+
 ## How it works
 
 1. Detect the browser's scripting engine and try built-in offsets, then cached offsets, then dynamic discovery from disk bundles or registered live bytecode.

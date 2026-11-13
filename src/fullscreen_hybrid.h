@@ -1,11 +1,21 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Disk cache is an optimization. A rejected cache never causes target writes. */
 #include "hybrid_cache_io.h"
+#ifndef FULLSCREEN_NO_REFERENCE
+#define FULLSCREEN_NO_REFERENCE 0
+#endif
+#if !FULLSCREEN_NO_REFERENCE
 #include "hbc_reference_profiles.h"
+#endif
 #include "diagnostic_events.h"
 #ifndef HYBRID_REFERENCE_LOOKUP
+#if FULLSCREEN_NO_REFERENCE
+#define HYBRID_REFERENCE_LOOKUP(firmware) NULL
+#define HYBRID_REFERENCE_NEXT(firmware,previous) NULL
+#else
 #define HYBRID_REFERENCE_LOOKUP reference_for_firmware
 #define HYBRID_REFERENCE_NEXT reference_next_for_firmware
+#endif
 #endif
 #ifndef HYBRID_REFERENCE_NEXT
 #define HYBRID_REFERENCE_NEXT(firmware,previous) NULL
@@ -99,7 +109,7 @@ static int hybrid_prepare_once(int pid, struct source *sources, int *attached, i
     hybrid_pending=0;
     uint32_t firmware=kernel_get_fw_version();
     if(!firmware) { DIAG_ERROR("hermes.firmware",0,"Current firmware is unavailable"); puts("Hybrid refused: current firmware is unavailable"); return -1; }
-    const struct hybrid_cache *reference=HYBRID_REFERENCE_LOOKUP(firmware);
+    const struct hybrid_cache *reference=FULLSCREEN_NO_REFERENCE?NULL:HYBRID_REFERENCE_LOOKUP(firmware);
     int reference_result=1;
     while(reference) {
         DIAG_STEP("hermes.reference"); DIAG_EVENT("Trying exact-firmware Hermes reference %08x",firmware);

@@ -1,11 +1,20 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef WEB_BROWSER_JSC_FULLSCREEN_H
 #define WEB_BROWSER_JSC_FULLSCREEN_H
+#ifndef FULLSCREEN_NO_REFERENCE
+#define FULLSCREEN_NO_REFERENCE 0
+#endif
+#if !FULLSCREEN_NO_REFERENCE
 #include "jsc_reference_profiles.h"
+#endif
 #include "jsc_discovery.h"
 #include "diagnostic_events.h"
 #ifndef JSC_REFERENCE_LOOKUP
+#if FULLSCREEN_NO_REFERENCE
+#define JSC_REFERENCE_LOOKUP(firmware) NULL
+#else
 #define JSC_REFERENCE_LOOKUP jsc_profile_for_firmware
+#endif
 #endif
 #ifndef JSC_NO_REFERENCE
 #define JSC_NO_REFERENCE 0
@@ -34,7 +43,7 @@ static int jsc_entry_idle(int pid, uintptr_t target, unsigned length) {
 static int jsc_select(struct jsc_context *c, struct jsc_snapshot *snapshot) {
     struct jsc_reference_profile disk;
     int cached=HC_FILE_MISSING,cache_loaded=0,reference_selected=0;
-    const struct jsc_reference_profile *reference=JSC_NO_REFERENCE?NULL:JSC_REFERENCE_LOOKUP(c->original.firmware);
+    const struct jsc_reference_profile *reference=(FULLSCREEN_NO_REFERENCE || JSC_NO_REFERENCE)?NULL:JSC_REFERENCE_LOOKUP(c->original.firmware);
     const char *source=NULL;
     jsc_pending=0;
     if(reference) {
