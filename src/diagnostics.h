@@ -6,9 +6,9 @@
 #include "hybrid_cache_io.h"
 #include "jsc_cache.h"
 #if FULLSCREEN_SAFE_SCAN && FULLSCREEN_LIVE_PLAN
-#define DIAG_BUILD "2026-11-10-test"
+#define DIAG_BUILD "2026-12-27-compat-r2-test"
 #else
-#define DIAG_BUILD "2026-11-10-release"
+#define DIAG_BUILD "2026-12-27-compat-r2-release"
 #endif
 enum { DIAG_EVENTS=256, DIAG_EVENT_BYTES=192, DIAG_CAPACITY=54272 };
 _Static_assert(DIAG_CAPACITY+HYBRID_CACHE_CAPACITY<INI_FILE_CAPACITY,"profile and report capacity");

@@ -15,6 +15,7 @@ enum { HA_OK=0, HA_UNSUPPORTED=1, HA_MISSING=2, HA_AMBIGUOUS=-1 };
 #define HA_MODULE_BYTES 192U
 struct ha_mem { unsigned length, reg, base, rip; int32_t displacement; };
 struct ha_raw { unsigned object, data, size; };
+struct ha_layout;
 struct ha_reader {
     void *context;
     int (*read)(void *, uintptr_t, void *, size_t);
@@ -22,6 +23,17 @@ struct ha_reader {
     size_t bytes, calls, runtimes, modules;
     size_t read_failures;
     const char *walk_stage;
+    int (*nonfile_provider)(struct ha_reader *,const struct ha_layout *,uintptr_t);
+    size_t nonfile_count;
+    unsigned vtable_rejected;
+    uintptr_t rejected_vtable;
+    struct {
+        const char *check;
+        uint8_t magic[8];
+        uint32_t file_length;
+        uint64_t length;
+        unsigned data_links;
+    } bad_buffer;
     uintptr_t first_runtime, first_owner;
     void (*observe_hbc)(void *,uintptr_t,const uint8_t *);
     void *observe_context;
@@ -169,22 +181,37 @@ static inline int ha_raw_anchor(const uint8_t *code, size_t n, struct ha_raw *ra
 }
 static inline int ha_buffer(struct ha_reader *r, uintptr_t provider, const struct ha_raw *raw,
                              uint8_t header[128], uintptr_t *buffer) {
+    r->bad_buffer.check=NULL;
     uintptr_t object=0; uint8_t contents[64];
-    if(ha_read(r,provider+raw->data,buffer,8) || !ha_pointer(*buffer) ||
-       ha_read(r,provider+raw->object,&object,8) || !ha_pointer(object) ||
-       ha_read(r,object,contents,sizeof(contents)))return HA_UNSUPPORTED;
+    r->walk_stage="buffer data pointer";
+    if(ha_read(r,provider+raw->data,buffer,8) || !ha_pointer(*buffer))return HA_UNSUPPORTED;
+    r->walk_stage="buffer object pointer";
+    if(ha_read(r,provider+raw->object,&object,8) || !ha_pointer(object))return HA_UNSUPPORTED;
+    r->walk_stage="buffer object read";
+    if(ha_read(r,object,contents,sizeof(contents)))return HA_UNSUPPORTED;
     unsigned cached=0;
     if(r->cache_headers)for(unsigned i=0;i<r->header_count;i++)if(r->headers[i].base==*buffer) {
         memcpy(header,r->headers[i].bytes,128); r->header_hits++; cached=1; break;
     }
+    r->walk_stage="buffer header read";
     if(!cached && ha_read(r,*buffer,header,128))return HA_UNSUPPORTED;
     static const uint8_t magic[]={0xc6,0x1f,0xbc,3,0xc1,3,0x19,0x1f};
     uint64_t length=ha_u64(contents+raw->size);
     uint32_t file_length=ha_u32(header+32);
     unsigned data_links=0;
     for(unsigned i=0;i<sizeof(contents);i+=8)if(ha_u64(contents+i)==*buffer)data_links++;
-    if(memcmp(header,magic,8) || file_length<128 || file_length>32U*1024*1024 ||
-       length<file_length || length>32U*1024*1024 || !data_links)return HA_UNSUPPORTED;
+    if(memcmp(header,magic,8))r->bad_buffer.check="buffer HBC magic";
+    else if(file_length<128 || file_length>32U*1024*1024)r->bad_buffer.check="buffer HBC length";
+    else if(length<file_length || length>32U*1024*1024)r->bad_buffer.check="buffer object length";
+    else if(!data_links)r->bad_buffer.check="buffer data backlink";
+    if(r->bad_buffer.check) {
+        r->walk_stage=r->bad_buffer.check;
+        memcpy(r->bad_buffer.magic,header,8);
+        r->bad_buffer.file_length=file_length;
+        r->bad_buffer.length=length;
+        r->bad_buffer.data_links=data_links;
+        return HA_UNSUPPORTED;
+    }
     if(r->cache_headers && !cached && r->header_count<32) {
         unsigned at=r->header_count++;
         r->headers[at].base=*buffer; memcpy(r->headers[at].bytes,header,128);
@@ -209,17 +236,25 @@ static inline int ha_provider_layout(struct ha_reader *r, const uint8_t module[H
             if(!ha_image(r,function,sizeof(code)) || ha_read(r,function,code,sizeof(code)) ||
                ha_raw_anchor(code,sizeof(code),&raw))continue;
             uintptr_t buffer=0; uint8_t header[128];
-            if(ha_buffer(r,provider,&raw,header,&buffer))continue;
+            int invalid=ha_buffer(r,provider,&raw,header,&buffer);
+            r->walk_stage="provider layout/getter";
+            if(invalid)continue;
             if(methods && memcmp(&raw,&found,sizeof(raw)))return HA_AMBIGUOUS;
             found=raw; methods++;
         }
         if(!methods)continue;
         layout->provider=field; layout->vtable=vtable; layout->raw=found; matches++;
     }
+    /* Discard speculative getter failures when a file provider was found. */
+    if(matches)r->bad_buffer.check=NULL;
     return matches==1?HA_OK:matches?HA_AMBIGUOUS:HA_UNSUPPORTED;
 }
 static inline int ha_walk(struct ha_reader *r, struct ha_layout *layout, struct ha_target *targets, size_t count) {
     r->header_count=r->header_hits=0;
+    r->nonfile_count=0;
+    r->vtable_rejected=0;
+    r->rejected_vtable=0;
+    r->bad_buffer.check=NULL;
     uintptr_t registry=0, root[3], head[2];
     r->walk_stage="registry root";
     if(ha_read(r,layout->registry_slot,&registry,8) || !ha_pointer(registry) ||
@@ -248,11 +283,28 @@ static inline int ha_walk(struct ha_reader *r, struct ha_layout *layout, struct 
             }
             r->walk_stage="module runtime backlink";
             if(ha_u64(m+layout->runtime)!=runtime)return HA_UNSUPPORTED;
+            /* Dynamic discovery needs a buffer-backed first module in the
+             * first nonempty runtime to establish the provider field and ABI. */
             if(!layout->vtable) { int ret=ha_provider_layout(r,m,layout); if(ret)return ret; }
-            r->walk_stage="provider identity/buffer";
+            r->walk_stage="provider pointer";
             provider=ha_u64(m+layout->provider);
-            if(!ha_pointer(provider) || ha_read(r,provider,&vtable,8) || vtable!=layout->vtable ||
-               ha_buffer(r,provider,&layout->raw,header,&buffer))return HA_UNSUPPORTED;
+            if(!ha_pointer(provider))return HA_UNSUPPORTED;
+            r->walk_stage="provider vtable read";
+            if(ha_read(r,provider,&vtable,8))return HA_UNSUPPORTED;
+            if(vtable!=layout->vtable) {
+                r->walk_stage="provider vtable mismatch";
+                if(!r->nonfile_provider || !r->nonfile_provider(r,layout,vtable)) {
+                    r->vtable_rejected=1;
+                    r->rejected_vtable=vtable;
+                    return HA_UNSUPPORTED;
+                }
+                /* The module remains in the list and must pass all link checks.
+                 * An empty raw buffer cannot supply a target or an HBC sample. */
+                r->nonfile_count++;
+                previous=module; module=ha_u64(m+8);
+                continue;
+            }
+            if(ha_buffer(r,provider,&layout->raw,header,&buffer))return HA_UNSUPPORTED;
             if(r->observe_hbc)r->observe_hbc(r->observe_context,buffer,header);
             if(r->observe_module)r->observe_module(r->module_context,runtime,module,provider,buffer,header);
             for(size_t t=0;t<count;t++)if(!memcmp(header,targets[t].header,128)) {

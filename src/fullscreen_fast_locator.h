@@ -45,6 +45,7 @@ static int anchor_copy(void *context, uintptr_t address, void *out, size_t size)
     }
     return 0;
 }
+#include "hermes_compat.h"
 /* Resolve known collector roles, then require the same strict instruction
  * shape. Neither symbol identity nor a readable export alone authorizes a walk. */
 static int anchor_collector(int pid,uint32_t handle,struct ha_reader *reader,
@@ -92,6 +93,8 @@ struct anchor_hbc_samples {
     const struct source *sources;
     size_t observed,shape[2],exact[2],used,unsampled;
     unsigned near_sampled[2]; uint8_t near_header[2][128];
+    uintptr_t near_base[2];
+    unsigned near_ambiguous[2];
     struct { uintptr_t base; uint8_t header[128]; } samples[8];
 };
 static void anchor_sample_hbc(void *context,uintptr_t base,const uint8_t *header) {
@@ -102,8 +105,13 @@ static void anchor_sample_hbc(void *context,uintptr_t base,const uint8_t *header
     for(unsigned i=0;i<2;i++) {
         if(!memcmp(header+8,s->sources[i].data+8,4) && !memcmp(header+32,s->sources[i].data+32,4)) {
             s->shape[i]++;
-            if(!s->near_sampled[i] && memcmp(header,s->sources[i].data,128)) {
-                memcpy(s->near_header[i],header,128); s->near_sampled[i]=1;
+            if(memcmp(header,s->sources[i].data,128)) {
+                if(!s->near_sampled[i]) {
+                    memcpy(s->near_header[i],header,128); s->near_sampled[i]=1;
+                    s->near_base[i]=base;
+                } else if(s->near_base[i]!=base || memcmp(s->near_header[i],header,128)) {
+                    s->near_ambiguous[i]=1;
+                }
             }
         }
         if(!memcmp(header,s->sources[i].data,128))s->exact[i]++;
@@ -178,8 +186,14 @@ static void anchor_report_hbc(const struct anchor_hbc_samples *s) {
     for(unsigned i=0;i<2;i++) {
         DIAG_EVENT("Native target %s expected_length=%zu same_shape=%zu exact=%zu",s->sources[i].title,s->sources[i].length,s->shape[i],s->exact[i]);
         if(s->near_sampled[i]) {
-            size_t at=0; while(at<128 && s->near_header[i][at]==s->sources[i].data[at])at++;
-            if(at<128)DIAG_EVENT("Native target %s same-shape first_difference=%zu expected=%02x observed=%02x",s->sources[i].title,at,s->sources[i].data[at],s->near_header[i][at]);
+            size_t first=128,last=0,differences=0;
+            for(size_t at=0;at<128;at++)if(s->near_header[i][at]!=s->sources[i].data[at]) {
+                if(!differences)first=at;
+                last=at; differences++;
+            }
+            DIAG_EVENT("Native target %s same-shape first_difference=%zu last_difference=%zu changed_bytes=%zu ambiguous=%u",
+                       s->sources[i].title,first,last,differences,s->near_ambiguous[i]);
+            (void)first; (void)last;
             DIAG_SPAN("native_same_shape_header",s->near_header[i],128);
         }
     }
@@ -254,6 +268,9 @@ static int locate_sources_fast(int pid, struct source *sources, size_t count, in
                 int status=0;
                 if(waitpid(pid,&status,0)!=pid || !WIFSTOPPED(status)) { DIAG_ERROR("hermes.native_stop",errno,"Cannot confirm ShellUI stop for native walk"); perror("waitpid"); return -1; }
                 reader.cache_headers=1;
+                uint32_t firmware=kernel_get_fw_version();
+                if(firmware==0x13200006 || firmware==0x14100003)
+                    reader.nonfile_provider=hermes_nonfile;
                 for(unsigned i=0;i<2;i++)targets[i]=(struct ha_target){.header=sources[i].data};
                 anchor_stage="object walk";
                 struct anchor_hbc_samples samples={.sources=sources};
@@ -264,6 +281,19 @@ static int locate_sources_fast(int pid, struct source *sources, size_t count, in
                 reader.observe_module=hmi_observe; reader.module_context=&identity;
 #endif
                 ret=ha_walk(&reader,&layout,targets,2);
+                if(reader.vtable_rejected) {
+                    int in_image=ha_image(&reader,reader.rejected_vtable,8);
+                    DIAG_EVENT("Hermes nonfile=%zu expected_vtable_rva=%lx rejected_vtable=%lx in_image=%d rejected_vtable_rva=%lx",
+                        reader.nonfile_count,layout.vtable-reader.image_base,reader.rejected_vtable,in_image,
+                        in_image?reader.rejected_vtable-reader.image_base:0UL);
+                    (void)in_image;
+                } else if(reader.nonfile_count)DIAG_EVENT("Hermes nonfile=%zu",reader.nonfile_count);
+                if(reader.bad_buffer.check) {
+                    DIAG_EVENT("Hermes rejected %s file_length=%u length=%llu data_links=%u",
+                        reader.bad_buffer.check,reader.bad_buffer.file_length,
+                        (unsigned long long)reader.bad_buffer.length,reader.bad_buffer.data_links);
+                    DIAG_BYTES("rejected_hbc_magic",reader.bad_buffer.magic,8);
+                }
                 if(ret && ret!=HA_MISSING) {
                     anchor_report_code(0,"collector_code",collector_code);
                     anchor_report_code(1,"modules_code",module_code);
@@ -281,6 +311,23 @@ static int locate_sources_fast(int pid, struct source *sources, size_t count, in
                            layout.raw.object,layout.raw.data,layout.raw.size);
                 for(unsigned i=0;i<2;i++)DIAG_EVENT("Hermes graph target %s: located=%s",sources[i].title,targets[i].base?"yes":"no");
                 if(ret)anchor_report_hbc(&samples);
+                /* HA_MISSING certifies complete list traversal. Never use
+                 * partial observations from a rejected or ambiguous graph. */
+                int variant=0;
+                if(ret==HA_MISSING && firmware==0x13200006 && targets[0].base && !targets[1].base &&
+                   samples.near_sampled[1] && !samples.near_ambiguous[1] &&
+                   samples.near_base[1]!=targets[0].base &&
+                   hermes_control_variant(&sources[1],samples.near_header[1])) {
+                    variant=hermes_control_equal(pid,&sources[1],samples.near_base[1],samples.near_header[1]);
+                    DIAG_EVENT("Hermes NPXS40003 functionSourceCount 2649->2450 body_verified=%d",variant);
+                    if(variant) {
+                        /* Local copy only. Preflight and transaction still
+                         * require all 128 bytes of the actual live identity. */
+                        memcpy(sources[1].data,samples.near_header[1],128);
+                        targets[1].base=samples.near_base[1];
+                        ret=HA_OK;
+                    }
+                }
                 if(!ret) {
                     for(unsigned i=0;i<2;i++) {
                         sources[i].base=targets[i].base;
@@ -291,7 +338,13 @@ static int locate_sources_fast(int pid, struct source *sources, size_t count, in
                     printf("Anchor walk: %zu runtimes / %zu modules; %zu bytes in %zu reads\n",
                            reader.runtimes,reader.modules,reader.bytes,reader.calls);
                     REPORT_TIMER("native_anchor",anchor_started);
-                    export_fixed_profile(&reader,&layout,collector,collector_code,sources);
+                    if(!variant && !reader.nonfile_count)
+                        export_fixed_profile(&reader,&layout,collector,collector_code,sources);
+                    else {
+                        printf("Hermes compatibility checks: empty providers=%zu verified control variant=%d; no profile export\n",
+                               reader.nonfile_count,variant);
+                        DIAG_EVENT("Hermes compatibility checks required each run; no fixed profile export");
+                    }
                     return 0;
                 }
                 if(ret==HA_AMBIGUOUS) { DIAG_ERROR("hermes.native_anchor",0,"Ambiguous providers or live HBC images"); puts("Ambiguous provider or live HBC images; no writes"); return -1; }
