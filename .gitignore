@@ -4,6 +4,11 @@
 !/README.md
 !/Makefile
 !/LICENSE
+!/browser_patch.c
+!/browser_patch.h
+!/resident.c
+!/schedule.h
+!/test_schedule.c
 !/src/
 /src/*
 !/src/*.c

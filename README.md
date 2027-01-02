@@ -24,6 +24,17 @@ A system notification reports the result. Reapply after rebooting or changing th
 
 Cache and diagnostics are saved to `/data/web-browser-fullscreen.ini` when needed. Include the complete file, if present, when reporting compatibility issues in [Issues](https://github.com/owendswang/ps5-web-browser-fullscreen/issues). See the release notes for compatibility details.
 
+## Resident mode (experimental)
+
+Build the optional resident payloads with `make resident`. Send
+`resident-fullscreen.elf` to start the background supervisor; it reapplies the
+patch after Rest Mode or a ShellUI restart. Send `resident-stop.elf` to stop it
+and restore the browser when the same ShellUI process is still running.
+
+This mode has not been tested on a console. It writes to a system process, so
+crashes or kernel panics are possible. Keep it out of the autoloader until
+console testing is complete.
+
 ## Build
 
 Install [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk#quick-start) first.
@@ -34,6 +45,7 @@ export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
 make
 ```
 Outputs: `web-browser-fullscreen.elf` and `web-browser-restore.elf`.
+The optional resident payloads are built separately with `make resident`.
 
 For diagnostic test builds:
 
